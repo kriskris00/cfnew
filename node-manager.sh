@@ -21,7 +21,15 @@
 # 扫描和做出口的 Python 助手脚本内嵌在本文件里，第一次用时自动写到 /tmp。
 # ======================================================================
 set -u
-VERSION="1.1.0"
+VERSION="1.2.0"
+# v1.2.0 新增（2026-11-28 用户要求）：
+#   B1 扫描改后台跑：setsid+nohup 脱离 SSH，断线也继续；进度写 /root/scans/<slug>/status；
+#   B2 SNI 默认自动取本机 Xray 的 Reality 域名，不再写死某台机器；
+#   B3 新增菜单 10 看扫描结果：进行中显示实时进度，完了直接显示结果文件；
+#   B4 暂停/续跑：菜单 10 里暂停（当前批走完才停，已扫的能用；没走完下一步的批由收尾 sweep 补完），
+#      暂停后可续跑（已测过的批跳过，累计结果不丢）。
+#   B5 修 grep -c 的 || echo 0 会拼出 "0\n0" 的老 bug，改用 || true。
+#   B6 菜单 read 遇 EOF（输入断掉）时直接退出，不再死循环刷“没这个选项”。
 # v1.1.0 修复（2026-11-28 代码审查后）：
 #   F1 扫描 masscan 输入去国家码 + 检查退出码；F2 出口重跑清全部 vless-reality 规则；
 #   F3 删出口 rproxy 正则改 DOTALL + 括号校验；F4 证书钩子（验证前后开关 443）+ 检查退出码；
@@ -35,9 +43,14 @@ VERSION="1.1.0"
 #   L11/L12 shellcheck 修复 + 菜单 IP 缓存 + ensure_deps 检查 apt。
 TMPD="/tmp/node-manager"
 mkdir -p "$TMPD"
+# 扫描记录（放 /root，机器重启也不丢；/tmp 会被清）
+SCAN_ROOT="/root/scans"
+mkdir -p "$SCAN_ROOT"
 
 # ---------------- 颜色 ----------------
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
+# 后台扫描 worker 写日志时不要颜色码
+if [ "${1:-}" = "__scan" ]; then RED=''; GREEN=''; YELLOW=''; CYAN=''; NC=''; fi
 info()  { echo -e "${CYAN}[*]${NC} $*"; }
 ok()    { echo -e "${GREEN}[OK]${NC} $*"; }
 warn()  { echo -e "${YELLOW}[!]${NC} $*"; }
@@ -882,6 +895,36 @@ INFOEOF
 # 2. 扫描反代 IP
 #   ASN/国家 → RADB/geo → masscan → 证书检查 → WS 完整测试 → 标位置
 # ======================================================================
+# 从本机 Xray 配置里找 Reality 域名（非 apple 的第一个 serverName）
+#   扫描的 SNI 测试就用本机的域名，不用别的机器的
+detect_local_sni() {
+  local cfg="/usr/local/etc/xray/config.json"
+  [ -f "$cfg" ] || return 1
+  jq -r '.inbounds[]? | .streamSettings?.realitySettings?.serverNames[]?' "$cfg" 2>/dev/null | grep -vi 'apple\.com' | head -n 1
+}
+
+# 启动后台扫描 worker（setsid+nohup 脱离 SSH，断线也继续跑）
+launch_scan_worker() {
+  local slug="$1"
+  local script
+  script=$(readlink -f "$0" 2>/dev/null || echo "$0")
+  setsid nohup bash "$script" __scan "$slug" > "$SCAN_ROOT/$slug/scan.log" 2>&1 < /dev/null &
+  ok "后台扫描已启动：$slug（日志：$SCAN_ROOT/$slug/scan.log）"
+}
+
+# 写扫描状态文件（worker 用；状态 RUNNING/DONE/PAUSED/FAILED）
+#   依赖全局变量 SCAN_DIR、SCAN_STARTED（worker 里设置）
+scan_write_status() {
+  {
+    echo "status=$1"
+    echo "batch=$2"
+    echo "found=$3"
+    echo "started=$SCAN_STARTED"
+    echo "pid=$$"
+    echo "updated=$(date '+%Y-%m-%d %H:%M:%S')"
+  } > "$SCAN_DIR/status"
+}
+
 scan_ips() {
   echo ""
   echo "========== 扫描反代 IP =========="
@@ -979,52 +1022,168 @@ PYEOF
   case "$STOP_AT" in
     ''|*[!0-9]*) warn "停数无效（$STOP_AT），用默认 5"; STOP_AT=5 ;;
   esac
-  read -rp "SNI（测能不能当出口，默认 ec2-54-250-33-75.ap-northeast-1.compute.amazonaws.com，AWS 的；测 166 用 www.apple.com）: " SNI
-  SNI=${SNI:-ec2-54-250-33-75.ap-northeast-1.compute.amazonaws.com}
+  # SNI 默认取本机 Xray 的 Reality 域名（不是 apple 的第一个 serverName）
+  SNI_DEFAULT=$(detect_local_sni || true)
+  SNI_DEFAULT=${SNI_DEFAULT:-www.apple.com}
+  read -rp "SNI（测能不能当出口，默认 $SNI_DEFAULT，本机 Reality 的域名；回车用默认）: " SNI
+  SNI=${SNI:-$SNI_DEFAULT}
   echo ""
-  warn "开始扫 $SLUG（$PFX 个前缀，$HOSTS 主机），够 $STOP_AT 个停。按 Ctrl+C 可随时停，进度会保留。"
+  # 同名扫描检查
+  local sdir="$SCAN_ROOT/$SLUG"
+  if [ -f "$sdir/status" ]; then
+    local st0 pid0
+    st0=$(grep '^status=' "$sdir/status" 2>/dev/null | cut -d= -f2)
+    if [ "$st0" = "RUNNING" ]; then
+      pid0=$(cat "$sdir/pid" 2>/dev/null || echo "")
+      if [ -n "$pid0" ] && kill -0 "$pid0" 2>/dev/null; then
+        err "这个 slug 正在扫（菜单 10 里看进度 / 暂停），换个名字或先暂停它"
+        return 1
+      fi
+    fi
+    if [ "$st0" = "PAUSED" ]; then
+      read -rp "这个 slug 有个已暂停的扫描，y=续跑它，n=删掉重扫： " RES
+      if [ "$RES" = "y" ] || [ "$RES" = "Y" ]; then
+        if [ ! -s "/tmp/scan-$SLUG-targets.txt" ]; then
+          err "targets 文件没了（/tmp 被清过），续跑不了，删掉重扫吧"
+          return 1
+        fi
+        rm -f "$sdir/pause"
+        launch_scan_worker "$SLUG"
+        info "已续跑。看进度 / 暂停 / 看结果：主菜单选 10"
+        read -rp "按回车回主菜单…"
+        return 0
+      fi
+    fi
+    warn "删掉旧的扫描记录 $SLUG，重新开始"
+    rm -rf "$sdir"
+  fi
+  # 写 job 文件（worker 读它；%q 转义，source 安全）
+  mkdir -p "$sdir"
+  {
+    printf 'MODE=%q\n' "$MODE"
+    printf 'SLUG=%q\n' "$SLUG"
+    printf 'CC=%q\n' "$CC"
+    printf 'BATCH=%q\n' "$BATCH"
+    printf 'STOP_AT=%q\n' "$STOP_AT"
+    printf 'SNI=%q\n' "$SNI"
+    printf 'PFX=%q\n' "$PFX"
+    printf 'HOSTS=%q\n' "$HOSTS"
+  } > "$sdir/job"
+  # 先写一个初始状态（worker 启动后会自己更新）
+  {
+    echo "status=RUNNING"
+    echo "batch=0/?"
+    echo "found=0"
+    echo "started=$(date '+%Y-%m-%d %H:%M:%S')"
+    echo "pid="
+    echo "updated=$(date '+%Y-%m-%d %H:%M:%S')"
+  } > "$sdir/status"
+  launch_scan_worker "$SLUG"
+  echo ""
+  ok "后台扫描已启动：$SLUG（$PFX 个前缀，$HOSTS 主机），够 $STOP_AT 个停"
+  info "SSH 断开也没事，扫描在后台继续跑"
+  info "看进度 / 暂停 / 看结果：主菜单选 10"
+  info "日志：$sdir/scan.log"
+  read -rp "按回车回主菜单…"
+}
+
+# ======================================================================
+# 后台扫描 worker（不交互）：bash node-manager.sh __scan <slug>
+#   读 /root/scans/<slug>/job；进度写 status；结果写 result.txt
+#   暂停：菜单 10 里 touch pause 文件，worker 在批边界停下，
+#   当前批一定走完（masscan→证书→SNI），已扫的能用；
+#   没走完下一步的批（只有中断残留的）由收尾 sweep 补完。
+#   续跑：已测过的批（有 sni 文件）跳过，累计结果从各批 sni 文件重建，不丢。
+# ======================================================================
+scan_worker() {
+  local slug="${1:-}"
+  [ -n "$slug" ] || { echo "用法：$0 __scan <slug>" >&2; exit 1; }
+  SCAN_DIR="$SCAN_ROOT/$slug"
+  [ -f "$SCAN_DIR/job" ] || { echo "找不到 job 文件：$SCAN_DIR/job" >&2; exit 1; }
+  # shellcheck disable=SC1090
+  . "$SCAN_DIR/job"
+  SCAN_STARTED=$(date '+%Y-%m-%d %H:%M:%S')
+  echo $$ > "$SCAN_DIR/pid"
+  write_pipe_certcheck; write_verify_fwd_sni; write_radb; write_geo; write_geo_ips
+  # 阳性对照：检查器坏了扫了也白扫
   info "阳性对照：CF 边缘 104.21.54.236:443 必须能出正确证书"
   echo "104.21.54.236:443" > "$TMPD/control-in.txt"
   python3 "$TMPD/pipe-certcheck.py" "$TMPD/control-in.txt" "$TMPD/control-out.txt" 2>&1 | tail -2
   if ! grep -q "104.21.54.236:443" "$TMPD/control-out.txt" 2>/dev/null; then
     err "阳性对照失败！检查器坏了，扫了也白扫。先修 pipe-certcheck.py（verify_mode 必须是 CERT_REQUIRED）"
-    return 1
+    scan_write_status FAILED "0/?" 0
+    exit 1
   fi
   ok "阳性对照通过，检查器正常"
-  # ---- 增量扫 ----
-  # L7 修复：用 : > 清空文件（裸重定向 shellcheck SC2188）
-  : > "/tmp/$SLUG-sni-ok.txt"
-  # 用 awk 按 BATCH 分组（从去国家码后的 targets 文件分批）
-  awk -v b="$BATCH" '{print > ("/tmp/scan-" "'"$SLUG"'" "-batch-" int((NR-1)/b) ".txt")}' "/tmp/scan-$SLUG-targets.txt"
-  NBATCH=$(ls /tmp/scan-$SLUG-batch-*.txt 2>/dev/null | wc -l | tr -d ' ')
-  [ "$NBATCH" = "0" ] && { err "分批失败，没有 batch 文件"; return 1; }
+  # targets 文件是交互端切好的；/tmp 被清过就没法跑
+  if [ ! -s "/tmp/scan-$slug-targets.txt" ]; then
+    err "targets 文件没了（/tmp 被清过？），这轮扫不了，重开一个扫描吧"
+    scan_write_status FAILED "0/?" 0
+    exit 1
+  fi
+  # 按 BATCH 分批（续跑时重新切，结果一样）
+  awk -v b="$BATCH" '{print > ("/tmp/scan-" "'"$slug"'" "-batch-" int((NR-1)/b) ".txt")}' "/tmp/scan-$slug-targets.txt"
+  NBATCH=$(ls /tmp/scan-$slug-batch-*.txt 2>/dev/null | wc -l | tr -d ' ')
+  if [ "$NBATCH" = "0" ]; then
+    err "分批失败，没有 batch 文件"
+    scan_write_status FAILED "0/?" 0
+    exit 1
+  fi
   info "共分 $NBATCH 批，每批 $BATCH 个前缀"
-  for bf in /tmp/scan-$SLUG-batch-*.txt; do
+  # 续跑：先从已有的各批 sni 文件重建累计结果（不丢已找到的）
+  : > "$SCAN_DIR/sni-ok.txt"
+  for sf in /tmp/$slug-batch-*-sni.txt; do
+    [ -f "$sf" ] && cat "$sf" >> "$SCAN_DIR/sni-ok.txt"
+  done
+  sort -u -o "$SCAN_DIR/sni-ok.txt" "$SCAN_DIR/sni-ok.txt"
+  FOUND=$(wc -l < "$SCAN_DIR/sni-ok.txt" | tr -d ' ')
+  FOUND=${FOUND:-0}
+  scan_write_status RUNNING "0/$NBATCH" "$FOUND"
+  PAUSED=0
+  DONE_BATCH=0
+  for bf in /tmp/scan-$slug-batch-*.txt; do
     bn=$(basename "$bf" | sed 's/.*batch-//;s/\.txt//')
+    DONE_BATCH=$((bn+1))
+    # 暂停信号：不再开新批（当前批已经走完才到这里）
+    if [ -f "$SCAN_DIR/pause" ]; then
+      info "收到暂停，不再开新批"
+      PAUSED=1
+      break
+    fi
+    # 这批已经完整测过（续跑时跳过）
+    if [ -f "/tmp/$slug-batch-$bn-sni.txt" ]; then
+      info "--- 第 $((bn+1))/$NBATCH 批已测过，跳过 ---"
+      continue
+    fi
     echo ""
     info "--- 第 $((bn+1))/$NBATCH 批 ---"
-    # masscan 扫 6 个 CF 端口（stderr 保留到文件，出错时能看到；检查退出码）
-    masscan -p443,2053,2083,2087,2096,8443 -iL "$bf" --rate 30000 -oL "/tmp/$SLUG-batch-$bn-masscan.txt" 2>"/tmp/$SLUG-batch-$bn-masscan.err"
-    if [ $? -ne 0 ]; then
-      err "masscan 失败（第 $((bn+1)) 批），看 /tmp/$SLUG-batch-$bn-masscan.err"
-      head -3 "/tmp/$SLUG-batch-$bn-masscan.err"
-      return 1
+    scan_write_status RUNNING "$((bn+1))/$NBATCH" "$FOUND"
+    # masscan 扫 6 个 CF 端口（stderr 保留到文件，出错时能看到）
+    if ! masscan -p443,2053,2083,2087,2096,8443 -iL "$bf" --rate 30000 -oL "/tmp/$slug-batch-$bn-masscan.txt" 2>"/tmp/$slug-batch-$bn-masscan.err"; then
+      err "masscan 失败（第 $((bn+1)) 批），看 /tmp/$slug-batch-$bn-masscan.err"
+      head -3 "/tmp/$slug-batch-$bn-masscan.err"
+      scan_write_status FAILED "$((bn+1))/$NBATCH" "$FOUND"
+      exit 1
     fi
-    OPEN_N=$(grep -c "^open" "/tmp/$SLUG-batch-$bn-masscan.txt" 2>/dev/null | tr -d ' ' || echo 0)
+    OPEN_N=$(grep -c "^open" "/tmp/$slug-batch-$bn-masscan.txt" 2>/dev/null | tr -d ' ' || true)
+    OPEN_N=${OPEN_N:-0}
     info "open 端点：$OPEN_N"
     if [ "$OPEN_N" = "0" ]; then continue; fi
     # 证书检查
-    python3 "$TMPD/pipe-certcheck.py" "/tmp/$SLUG-batch-$bn-masscan.txt" "/tmp/$SLUG-batch-$bn-cert.txt" 2>&1 | tail -1
-    CERT_N=$(grep -c "CERT-OK" "/tmp/$SLUG-batch-$bn-cert.txt" 2>/dev/null || echo 0)
+    python3 "$TMPD/pipe-certcheck.py" "/tmp/$slug-batch-$bn-masscan.txt" "/tmp/$slug-batch-$bn-cert.txt" 2>&1 | tail -1
+    CERT_N=$(grep -c "CERT-OK" "/tmp/$slug-batch-$bn-cert.txt" 2>/dev/null || true)
+    CERT_N=${CERT_N:-0}
     info "证书通过：$CERT_N"
     if [ "$CERT_N" = "0" ]; then continue; fi
     # SNI 转发测试（能不能当出口）
-    python3 "$TMPD/verify-fwd-sni.py" "/tmp/$SLUG-batch-$bn-cert.txt" "/tmp/$SLUG-batch-$bn-sni.txt" "$SNI" 2>&1 | tail -1
-    SNI_N=$(wc -l < "/tmp/$SLUG-batch-$bn-sni.txt" 2>/dev/null || echo 0)
+    python3 "$TMPD/verify-fwd-sni.py" "/tmp/$slug-batch-$bn-cert.txt" "/tmp/$slug-batch-$bn-sni.txt" "$SNI" 2>&1 | tail -1
+    SNI_N=$(wc -l < "/tmp/$slug-batch-$bn-sni.txt" 2>/dev/null | tr -d ' ' || true)
+    SNI_N=${SNI_N:-0}
     info "SNI 通过（能当出口）：$SNI_N"
     if [ "$SNI_N" != "0" ]; then
-      cat "/tmp/$SLUG-batch-$bn-sni.txt" >> "/tmp/$SLUG-sni-ok.txt"
-      FOUND=$(wc -l < "/tmp/$SLUG-sni-ok.txt")
+      cat "/tmp/$slug-batch-$bn-sni.txt" >> "$SCAN_DIR/sni-ok.txt"
+      FOUND=$(wc -l < "$SCAN_DIR/sni-ok.txt" | tr -d ' ')
+      FOUND=${FOUND:-0}
       ok "累计找到 $FOUND 个"
       if [ "$STOP_AT" != "0" ] && [ "$FOUND" -ge "$STOP_AT" ]; then
         ok "够 $STOP_AT 个了，停"
@@ -1032,22 +1191,54 @@ PYEOF
       fi
     fi
   done
+  # 收尾 sweep：把已经扫出 open、但还没走完下一步的批补完
+  #   （暂停不会留这种残留，主要是之前中断/崩溃后残留的）
+  for mf in /tmp/$slug-batch-*-masscan.txt; do
+    [ -f "$mf" ] || continue
+    bn=$(basename "$mf" | sed 's/.*batch-//;s/-masscan\.txt//')
+    [ -f "/tmp/$slug-batch-$bn-sni.txt" ] && continue
+    OPEN_N=$(grep -c "^open" "$mf" 2>/dev/null | tr -d ' ' || true)
+    OPEN_N=${OPEN_N:-0}
+    [ "$OPEN_N" = "0" ] && continue
+    info "补做第 $((bn+1)) 批的下一步（证书→SNI）…"
+    if [ ! -f "/tmp/$slug-batch-$bn-cert.txt" ]; then
+      python3 "$TMPD/pipe-certcheck.py" "$mf" "/tmp/$slug-batch-$bn-cert.txt" 2>&1 | tail -1
+    fi
+    CERT_N=$(grep -c "CERT-OK" "/tmp/$slug-batch-$bn-cert.txt" 2>/dev/null || true)
+    CERT_N=${CERT_N:-0}
+    if [ "$CERT_N" = "0" ]; then
+      : > "/tmp/$slug-batch-$bn-sni.txt"
+      continue
+    fi
+    python3 "$TMPD/verify-fwd-sni.py" "/tmp/$slug-batch-$bn-cert.txt" "/tmp/$slug-batch-$bn-sni.txt" "$SNI" 2>&1 | tail -1
+    SNI_N=$(wc -l < "/tmp/$slug-batch-$bn-sni.txt" 2>/dev/null | tr -d ' ' || true)
+    SNI_N=${SNI_N:-0}
+    if [ "$SNI_N" != "0" ]; then
+      cat "/tmp/$slug-batch-$bn-sni.txt" >> "$SCAN_DIR/sni-ok.txt"
+      FOUND=$(wc -l < "$SCAN_DIR/sni-ok.txt" | tr -d ' ')
+      FOUND=${FOUND:-0}
+      ok "累计找到 $FOUND 个"
+    fi
+  done
+  # 结算：标位置、存结果（暂停也结算，已扫的能用）
   echo ""
-  echo "==================== 扫描结果：$SLUG ===================="
-  FOUND=$(wc -l < "/tmp/$SLUG-sni-ok.txt" 2>/dev/null || echo 0)
-  echo "找到 $FOUND 个能当出口的 IP"
+  FOUND=$(wc -l < "$SCAN_DIR/sni-ok.txt" 2>/dev/null | tr -d ' ' || true)
+  FOUND=${FOUND:-0}
   if [ "$FOUND" != "0" ]; then
-    # 标位置
-    python3 "$TMPD/geo-ips.py" "/tmp/$SLUG-sni-ok.txt" "/tmp/$SLUG-sni-ok-geo.txt" 2>&1 | tail -1
-    echo "--- 带位置的清单（/tmp/$SLUG-sni-ok-geo.txt）---"
-    cat "/tmp/$SLUG-sni-ok-geo.txt"
-    cp "/tmp/$SLUG-sni-ok-geo.txt" "/root/$SLUG-working-ips.txt" 2>/dev/null
-    echo "已保存到 /root/$SLUG-working-ips.txt"
+    python3 "$TMPD/geo-ips.py" "$SCAN_DIR/sni-ok.txt" "$SCAN_DIR/result.txt" 2>&1 | tail -1
+    cp "$SCAN_DIR/result.txt" "/root/$slug-working-ips.txt" 2>/dev/null
+    ok "结果已保存：$SCAN_DIR/result.txt（也存了一份到 /root/$slug-working-ips.txt）"
   else
-    echo "一个没找到。这个 ASN/国家里没有能当出口的反代 IP。"
+    : > "$SCAN_DIR/result.txt"
+    info "一个没找到。这个 ASN/国家里没有能当出口的反代 IP。"
   fi
-  echo "======================================================"
-  read -rp "按回车回主菜单…"
+  if [ "$PAUSED" = "1" ]; then
+    scan_write_status PAUSED "$DONE_BATCH/$NBATCH" "$FOUND"
+    ok "已暂停，找到 $FOUND 个（结果已保存，菜单 10 里可以续跑）"
+  else
+    scan_write_status DONE "$DONE_BATCH/$NBATCH" "$FOUND"
+    ok "扫描完成，找到 $FOUND 个"
+  fi
 }
 
 # ======================================================================
@@ -1625,6 +1816,116 @@ check_cert() {
 # ======================================================================
 # 主菜单
 # ======================================================================
+# 10. 查看扫描结果
+#   进行中 → 显示实时进度（第几批、找到几个、日志最后几行），可暂停；
+#   已暂停 → 显示已扫到的部分结果，可续跑；
+#   已完成 → 直接显示结果文件；失败 → 显示日志尾巴。
+view_scan_results() {
+  echo ""
+  echo "========== 扫描结果 =========="
+  if [ ! -d "$SCAN_ROOT" ] || [ -z "$(ls -A "$SCAN_ROOT" 2>/dev/null)" ]; then
+    info "还没有扫描记录。去菜单 2 开始一个扫描。"
+    read -rp "按回车回主菜单…"
+    return 0
+  fi
+  echo "扫描记录："
+  local d slug st batch found started wpid
+  for d in "$SCAN_ROOT"/*/; do
+    [ -d "$d" ] || continue
+    slug=$(basename "$d")
+    st=$(grep '^status=' "$d/status" 2>/dev/null | cut -d= -f2)
+    batch=$(grep '^batch=' "$d/status" 2>/dev/null | cut -d= -f2)
+    found=$(grep '^found=' "$d/status" 2>/dev/null | cut -d= -f2)
+    case "$st" in
+      RUNNING) st="进行中" ;;
+      DONE) st="已完成" ;;
+      PAUSED) st="已暂停" ;;
+      FAILED) st="失败" ;;
+      *) st="未知" ;;
+    esac
+    echo "  $slug — $st，第 ${batch:-?} 批，找到 ${found:-0} 个"
+  done
+  echo ""
+  read -rp "看哪个（输 slug；回车=看全部已完成/已暂停的清单；q=返回）: " PICK || return 0
+  case "$PICK" in
+    q|Q) return 0 ;;
+    "")
+      for d in "$SCAN_ROOT"/*/; do
+        [ -d "$d" ] || continue
+        slug=$(basename "$d")
+        st=$(grep '^status=' "$d/status" 2>/dev/null | cut -d= -f2)
+        [ "$st" = "DONE" ] || [ "$st" = "PAUSED" ] || continue
+        echo ""
+        echo "--- $slug（$st）---"
+        if [ -s "$d/result.txt" ]; then cat "$d/result.txt"; else echo "（没找到能用的 IP）"; fi
+      done
+      read -rp "按回车回主菜单…"
+      return 0
+      ;;
+  esac
+  local sdir="$SCAN_ROOT/$PICK"
+  if [ ! -d "$sdir" ]; then
+    err "没有这个扫描：$PICK"
+    read -rp "按回车回主菜单…"
+    return 1
+  fi
+  st=$(grep '^status=' "$sdir/status" 2>/dev/null | cut -d= -f2)
+  batch=$(grep '^batch=' "$sdir/status" 2>/dev/null | cut -d= -f2)
+  found=$(grep '^found=' "$sdir/status" 2>/dev/null | cut -d= -f2)
+  started=$(grep '^started=' "$sdir/status" 2>/dev/null | cut -d= -f2-)
+  case "$st" in
+    RUNNING)
+      # 进程还在不在（机器重启过的话状态文件会残留 RUNNING）
+      wpid=$(cat "$sdir/pid" 2>/dev/null || echo "")
+      if [ -z "$wpid" ] || ! kill -0 "$wpid" 2>/dev/null; then
+        warn "这个扫描显示进行中，但进程已经没了（可能是机器重启过）。当作已中断。"
+        echo "--- 最后 15 行日志 ---"
+        tail -15 "$sdir/scan.log" 2>/dev/null
+        read -rp "按回车回主菜单…"
+        return 0
+      fi
+      echo ""
+      echo "--- $PICK 进行中 ---"
+      echo "开始：$started，第 $batch 批，已找到 ${found:-0} 个"
+      echo "--- 实时进度（日志最后 8 行）---"
+      tail -8 "$sdir/scan.log" 2>/dev/null
+      echo ""
+      read -rp "要暂停这个扫描吗？（y=暂停，当前批跑完就停，已扫的能用；n=返回）: " ANS
+      if [ "$ANS" = "y" ] || [ "$ANS" = "Y" ]; then
+        touch "$sdir/pause"
+        ok "已发暂停信号：当前这批走完就停，结果会保存到 $sdir/result.txt"
+      fi
+      ;;
+    PAUSED)
+      echo ""
+      echo "--- $PICK 已暂停（第 $batch 批，找到 ${found:-0} 个）---"
+      if [ -s "$sdir/result.txt" ]; then cat "$sdir/result.txt"; else echo "（还没找到能用的 IP）"; fi
+      echo ""
+      read -rp "要继续扫吗？（y=续跑，n=返回）: " ANS
+      if [ "$ANS" = "y" ] || [ "$ANS" = "Y" ]; then
+        rm -f "$sdir/pause"
+        launch_scan_worker "$PICK"
+        ok "已续跑，菜单 10 里看进度"
+      fi
+      ;;
+    DONE)
+      echo ""
+      echo "--- $PICK 已完成（找到 ${found:-0} 个）---"
+      if [ -s "$sdir/result.txt" ]; then cat "$sdir/result.txt"; else echo "（没找到能用的 IP）"; fi
+      ;;
+    FAILED)
+      echo ""
+      echo "--- $PICK 失败 ---"
+      tail -15 "$sdir/scan.log" 2>/dev/null
+      ;;
+    *)
+      warn "状态未知，看日志："
+      tail -15 "$sdir/scan.log" 2>/dev/null
+      ;;
+  esac
+  read -rp "按回车回主菜单…"
+}
+
 main_menu() {
   # L12 修复：公网 IP 缓存一次，不要每次刷新菜单都 curl（菜单会卡）
   MENU_IP=$(curl -s --max-time 3 https://api.ipify.org 2>/dev/null || echo '?')
@@ -1634,6 +1935,14 @@ main_menu() {
     echo "  节点管理一体脚本 v$VERSION"
     echo "  主机：$(hostname)，IP：$MENU_IP"
     echo "  Xray：$(xray version 2>/dev/null | head -1 || echo '未安装')"
+    # 有进行中的扫描时提示一句
+    for _sd in "$SCAN_ROOT"/*/; do
+      [ -f "$_sd/status" ] || continue
+      grep -q '^status=RUNNING' "$_sd/status" 2>/dev/null || continue
+      _sb=$(grep '^batch=' "$_sd/status" 2>/dev/null | cut -d= -f2)
+      _sf=$(grep '^found=' "$_sd/status" 2>/dev/null | cut -d= -f2)
+      echo "  扫描进行中：$(basename "$_sd")（第 ${_sb:-?} 批，找到 ${_sf:-0} 个，菜单 10 看进度）"
+    done
     echo "======================================================"
     echo "  1) 建节点（新 VPS 一步到位：系统+Xray+防火墙+证书+SSH）"
     echo "  2) 扫描反代 IP（ASN/国家 → masscan → 证书 → WS 测试）"
@@ -1644,9 +1953,10 @@ main_menu() {
     echo "  7) 节点状态检查（Xray / 防火墙 / 端口 / 证书）"
     echo "  8) 删出口（恢复为正常节点）"
     echo "  9) 证书续期检查"
+    echo "  10) 查看扫描结果（进行中看实时进度，完了看清单；可暂停 / 续跑）"
     echo "  0) 退出"
     echo "======================================================"
-    read -rp "选一个 [0-9]: " CHOICE
+    read -rp "选一个 [0-10]: " CHOICE || { echo "输入结束，退出"; exit 0; }
     case "$CHOICE" in
       1) build_node ;;
       2) scan_ips ;;
@@ -1657,10 +1967,17 @@ main_menu() {
       7) check_status ;;
       8) remove_egress ;;
       9) check_cert ;;
+      10) view_scan_results ;;
       0) echo "再见"; exit 0 ;;
       *) warn "没这个选项"; sleep 1 ;;
     esac
   done
 }
+
+# worker 模式：后台扫描，不进菜单
+if [ "${1:-}" = "__scan" ]; then
+  scan_worker "${2:-}"
+  exit $?
+fi
 
 main_menu
